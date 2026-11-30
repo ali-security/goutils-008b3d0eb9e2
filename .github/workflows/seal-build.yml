@@ -1,0 +1,95 @@
+name: seal-build
+
+# Build-and-pack only: the test suite runs on Travis (.travis.yml).
+# Produces the Go module zip github.com/Masterminds/goutils@v1.1.0 exactly as
+# proxy.golang.org serves it (golang.org/x/mod/zip.CreateFromDir).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      MODULE_PATH: github.com/Masterminds/goutils
+      MODULE_VERSION: v1.1.0
+      # Upstream commit tagged v1.1.0; its .travis.yml is what the published zip carries.
+      BASE_COMMIT: 41ac8693c5c10a92ea1ff5ac3a7f95646f6123b0
+      GOPROXY: https://proxy.golang.org,direct
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache: false
+
+      - name: Build x/mod zip helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/helper"
+          cd "$RUNNER_TEMP/helper"
+          cat > main.go <<'EOF'
+          package main
+
+          import (
+              "os"
+
+              "golang.org/x/mod/module"
+              "golang.org/x/mod/zip"
+          )
+
+          func main() {
+              f, err := os.Create(os.Args[4])
+              if err != nil {
+                  panic(err)
+              }
+              defer f.Close()
+              v := module.Version{Path: os.Args[1], Version: os.Args[2]}
+              if err := zip.CreateFromDir(f, v, os.Args[3]); err != nil {
+                  panic(err)
+              }
+          }
+          EOF
+          go mod init sealhelper
+          go get golang.org/x/mod@v0.24.0
+          go build -o "$RUNNER_TEMP/modzip" .
+
+      - name: Stage module tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/modsrc"
+          rm -rf "$stage" && mkdir -p "$stage"
+          # .github/ (this workflow) and the harness .gitignore are not part of the release.
+          tar -c --exclude=.git --exclude=.github --exclude=.gitignore -C "$GITHUB_WORKSPACE/src" . | tar -x -C "$stage"
+          # .travis.yml ships in the module zip; any fork-side CI edit must not reach it.
+          cd "$GITHUB_WORKSPACE/src"
+          git cat-file -e "$BASE_COMMIT^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE_COMMIT"
+          git show "$BASE_COMMIT:.travis.yml" > "$stage/.travis.yml"
+          test ! -e "$stage/.github"
+          test ! -e "$stage/.gitignore"
+          ls -la "$stage"
+
+      - name: Create module zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          "$RUNNER_TEMP/modzip" "$MODULE_PATH" "$MODULE_VERSION" "$RUNNER_TEMP/modsrc" "$GITHUB_WORKSPACE/dist/$MODULE_VERSION.zip"
+          unzip -Z1 "$GITHUB_WORKSPACE/dist/$MODULE_VERSION.zip"
+          test "$(unzip -Z1 "$GITHUB_WORKSPACE/dist/$MODULE_VERSION.zip" | wc -l)" -eq 13
+          sha256sum "$GITHUB_WORKSPACE/dist/$MODULE_VERSION.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: dist/v1.1.0.zip
+          if-no-files-found: error
